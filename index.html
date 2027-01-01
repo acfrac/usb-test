@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bench Feather USB test V2</title>
+<style>
+body{font:18px/1.45 system-ui,sans-serif;margin:0 auto;max-width:760px;padding:20px;background:#fff;color:#111}
+button{font:inherit;font-weight:600;min-height:56px;padding:0 22px;margin:4px 8px 4px 0;border:2px solid #111;border-radius:8px;background:#fff;color:#111}
+button:disabled{opacity:.4}
+#result{font-size:30px;font-weight:700;padding:16px;margin:16px 0;border:3px solid #111;border-radius:8px}
+#result.pass{background:#0a6b2d;color:#fff}#result.fail{background:#a51616;color:#fff}
+#log{white-space:pre-wrap;font:14px/1.4 monospace;background:#f1f1f1;padding:12px;height:220px;overflow:auto}
+</style></head><body>
+<h1>Bench Feather USB test V2</h1>
+<p>1. Plug in the Feather. 2. Tap Connect and choose it. 3. Tap Start test.</p>
+<button id="usb">Connect</button><button id="serial">Connect (other method)</button><button id="start" disabled>Start test</button>
+<div id="result" role="status" aria-live="polite">Not connected</div>
+<p>Received: <b id="ok">0</b> of 100 &nbsp; Damaged: <b id="bad">0</b> &nbsp; Repeated: <b id="dup">0</b></p>
+<div id="log"></div>
+<script>
+const $=id=>document.getElementById(id),TOTAL=100;
+let send=null,seen=new Set(),bad=0,dup=0,buf='',running=false,timer=null;
+function log(t){$('log').textContent+=t+'\n';$('log').scrollTop=1e9}
+function show(t,c=''){$('result').textContent=t;$('result').className=c}
+function counts(){$('ok').textContent=seen.size;$('bad').textContent=bad;$('dup').textContent=dup}
+function finish(why){
+  if(!running)return;running=false;clearTimeout(timer);$('start').disabled=!send;
+  const pass=seen.size===TOTAL&&!bad&&!dup;
+  show(pass?'PASS: 100 of 100 received':'FAIL: '+seen.size+' of 100 received',pass?'pass':'fail');
+  log(why);
+  if(!pass&&seen.size){const m=[];for(let i=1;i<=TOTAL;i++)if(!seen.has(i))m.push(i);if(m.length)log('Missing: '+m.join(', '))}
+}
+function arm(){clearTimeout(timer);timer=setTimeout(()=>finish('No message for 5 seconds'),5000)}
+function take(line){
+  if(!running)return;
+  const i=line.lastIndexOf('T,');
+  if(line.includes('HELLO,USBTEST')){arm();log('Feather answered');return}
+  if(line.trim()==='DONE'){finish('Feather finished sending');return}
+  if(i<0)return;
+  arm();
+  const m=/^T,(\d+),100,([0-9A-F]{2})$/.exec(line.slice(i).trim());
+  const n=m?+m[1]:0;
+  let sum=0;if(m)for(const c of 'T,'+m[1]+',100')sum+=c.charCodeAt(0);
+  if(!m||n<1||n>TOTAL||(sum&255)!==parseInt(m[2],16))bad++;
+  else if(seen.has(n))dup++;else seen.add(n);
+  counts();
+}
+function feed(t){buf+=t;const p=buf.split('\n');buf=p.pop();p.forEach(take)}
+function ready(f,how){send=f;$('start').disabled=false;$('usb').disabled=$('serial').disabled=true;show('Connected. Tap Start test.');log('Connected: '+how)}
+function lost(e){send=null;$('usb').disabled=$('serial').disabled=false;log('Connection lost: '+(e&&e.message||'unplugged'));
+  if(running)finish('Connection lost');else show('Not connected');$('start').disabled=true}
+function failed(e){log(e.name+': '+e.message);show('Could not connect. See the log.','fail')}
+$('usb').onclick=async()=>{
+  if(!navigator.usb)return show('This browser has no WebUSB here. Use Chrome and an https address.','fail');
+  let d;
+  try{
+    d=await navigator.usb.requestDevice({filters:[{vendorId:0x239A}]});
+    await d.open();if(!d.configuration)await d.selectConfiguration(1);
+    const fs=d.configuration.interfaces,cls=(f,c)=>f.alternates[0].interfaceClass===c;
+    const data=fs.find(f=>cls(f,10)),ctl=fs.filter(f=>cls(f,2)&&(!data||f.interfaceNumber<data.interfaceNumber)).pop();
+    if(!data||!ctl)throw new Error('No USB serial port found on this device');
+    await d.claimInterface(ctl.interfaceNumber);await d.claimInterface(data.interfaceNumber);
+    const req=(r,v,b)=>d.controlTransferOut({requestType:'class',recipient:'interface',request:r,value:v,index:ctl.interfaceNumber},b);
+    await req(0x20,0,new Uint8Array([0,0xC2,1,0,0,0,8]));await req(0x22,3);
+    const eps=data.alternates[0].endpoints,i=eps.find(e=>e.direction==='in'),o=eps.find(e=>e.direction==='out');
+    ready(t=>d.transferOut(o.endpointNumber,new TextEncoder().encode(t)),'WebUSB');
+    const dec=new TextDecoder();
+    (async()=>{try{for(;;){const r=await d.transferIn(i.endpointNumber,i.packetSize);
+      if(r.status==='stall'){await d.clearHalt('in',i.endpointNumber);continue}
+      if(r.data)feed(dec.decode(r.data,{stream:true}))}}catch(e){lost(e)}})();
+  }catch(e){try{if(d&&d.opened)await d.close()}catch(_){}failed(e)}
+};
+$('serial').onclick=async()=>{
+  if(!navigator.serial)return show('This browser has no Web Serial here. Try the first Connect button.','fail');
+  try{
+    const p=await navigator.serial.requestPort();await p.open({baudRate:115200});
+    await p.setSignals({dataTerminalReady:true,requestToSend:true});
+    const w=p.writable.getWriter(),r=p.readable.getReader(),dec=new TextDecoder();
+    ready(t=>w.write(new TextEncoder().encode(t)),'Web Serial');
+    (async()=>{try{for(;;){const x=await r.read();if(x.done)throw new Error('port closed');feed(dec.decode(x.value,{stream:true}))}}catch(e){lost(e)}})();
+  }catch(e){failed(e)}
+};
+$('start').onclick=async()=>{
+  seen=new Set();bad=dup=0;buf='';counts();running=true;$('start').disabled=true;show('Testing...');log('Sent START');arm();
+  try{await send('START\n')}catch(e){finish('Send failed: '+e.message)}
+};
+</script></body></html>
